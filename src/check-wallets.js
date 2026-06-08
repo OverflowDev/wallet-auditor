@@ -108,6 +108,21 @@ function writeCsv(filePath, rows) {
   fs.writeFileSync(filePath, `${lines.join('\n')}\n`, 'utf8');
 }
 
+function writePassedWallets(txtPath, csvPath, rows) {
+  const passedRows = rows.filter((row) => row.pass);
+  const addresses = passedRows.map((row) => row.wallet);
+  fs.writeFileSync(txtPath, addresses.length ? `${addresses.join('\n')}\n` : '', 'utf8');
+
+  const headers = ['wallet', 'sybilScore', 'mainnetTxCount', 'walletAgeDays', 'activeDays', 'mintedNftCount', 'holdingRate'];
+  const lines = [headers.join(',')];
+  for (const row of passedRows) {
+    lines.push(headers.map((header) => csvEscape(row[header])).join(','));
+  }
+  fs.writeFileSync(csvPath, `${lines.join('\n')}\n`, 'utf8');
+
+  return passedRows.length;
+}
+
 class EtherscanClient {
   constructor(apiKey, delayMs, chainId = '1', maxRetries = 4) {
     this.apiKey = apiKey;
@@ -469,14 +484,18 @@ async function main() {
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
   const jsonPath = path.join(outputDir, `wallet_report_${timestamp}.json`);
   const csvPath = path.join(outputDir, `wallet_report_${timestamp}.csv`);
+  const passedTxtPath = path.join(outputDir, `passed_wallets_${timestamp}.txt`);
+  const passedCsvPath = path.join(outputDir, `passed_wallets_${timestamp}.csv`);
 
   fs.writeFileSync(jsonPath, JSON.stringify({ generatedAt: new Date().toISOString(), config: { ...config, apis: { ...config.apis, etherscanApiKey: '***', alchemyApiKey: config.apis.alchemyApiKey ? '***' : '' } }, rows }, null, 2), 'utf8');
   writeCsv(csvPath, rows);
+  const passed = writePassedWallets(passedTxtPath, passedCsvPath, rows);
 
-  const passed = rows.filter((row) => row.pass).length;
   console.log(`Done. Passed: ${passed}/${rows.length}`);
   console.log(`JSON: ${jsonPath}`);
   console.log(`CSV:  ${csvPath}`);
+  console.log(`Passed TXT: ${passedTxtPath}`);
+  console.log(`Passed CSV: ${passedCsvPath}`);
 }
 
 main().catch((error) => {

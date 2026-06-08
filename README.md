@@ -120,7 +120,11 @@ Each run writes timestamped reports to `results/`:
 ```text
 results/wallet_report_<timestamp>.json
 results/wallet_report_<timestamp>.csv
+results/passed_wallets_<timestamp>.txt
+results/passed_wallets_<timestamp>.csv
 ```
+
+`passed_wallets_<timestamp>.txt` contains only wallet addresses that passed, one per line. It is useful when you want to feed the approved wallets into another script.
 
 CSV columns include:
 
@@ -134,16 +138,36 @@ The JSON report also includes detailed minted NFT records.
 
 The sybil filter is a configurable heuristic, not an official universal sybil detector.
 
-A wallet receives points for weak signals such as:
+The score starts at `0`. The script adds points from `sybilWeights` whenever a wallet fails a matching rule:
 
-- low mainnet transaction count
-- new wallet age
-- low number of active days
-- no detected NFT mints
-- low holding rate
-- no current NFT holdings, if required
+```json
+{
+  "lowTxCount": 20,
+  "newWallet": 20,
+  "lowActiveDays": 15,
+  "noMintedNfts": 15,
+  "lowHoldingRate": 20,
+  "noCurrentNftHolding": 10
+}
+```
 
-A wallet passes when it satisfies the hard minimums and its `sybilScore` is less than or equal to `maxSybilScore`.
+Scoring rules:
+
+- Add `lowTxCount` when `mainnetTxCount < minMainnetTx`
+- Add `newWallet` when `walletAgeDays < minWalletAgeDays`
+- Add `lowActiveDays` when `activeDays < minActiveDays`
+- Add `noMintedNfts` when `mintedNftCount < minMintedNfts`
+- Add `lowHoldingRate` when holdings are checked and `holdingRate < minHoldingRate`
+- Add `noCurrentNftHolding` when holdings are checked, `requireCurrentNftHolding` is `true`, and `currentNftHoldingCount` is `0`
+
+A wallet passes only when both are true:
+
+- It satisfies the hard minimums: tx count, wallet age, active days, minted NFT count, and holding rules when enabled.
+- Its `sybilScore` is less than or equal to `maxSybilScore`.
+
+Example with default weights: if a wallet has too few transactions and no detected NFT mints, its score is `20 + 15 = 35`.
+
+If Alchemy holdings are unavailable, holding-rate scoring is skipped unless `requireHoldingsCheck` is `true`.
 
 ## Scripts
 
