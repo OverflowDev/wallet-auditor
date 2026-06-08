@@ -43,6 +43,23 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isRateLimitError(error) {
+  return /rate limit|too many requests|max calls per sec/i.test(String(error && error.message ? error.message : error));
+}
+
+function normalizeAlchemyApiKey(apiKey) {
+  const value = String(apiKey || '').trim();
+  if (!value) return '';
+
+  try {
+    const url = new URL(value);
+    const parts = url.pathname.split('/').filter(Boolean);
+    return parts[parts.length - 1] || '';
+  } catch (_) {
+    return value;
+  }
+}
+
 function loadWallets(walletsFile) {
   const text = fs.readFileSync(walletsFile, 'utf8');
   const matches = text.match(ADDRESS_RE) || [];
@@ -77,6 +94,7 @@ function writeCsv(filePath, rows) {
     'walletAgeDays',
     'activeDays',
     'mintedNftCount',
+    'holdingsChecked',
     'currentNftHoldingCount',
     'heldMintedNftCount',
     'holdingRate',
@@ -91,13 +109,39 @@ function writeCsv(filePath, rows) {
 }
 
 class EtherscanClient {
-  constructor(apiKey, delayMs) {
+  constructor(apiKey, delayMs, chainId = '1', maxRetries = 4) {
     this.apiKey = apiKey;
     this.delayMs = delayMs;
+    this.chainId = String(chainId || '1');
+    this.maxRetries = maxRetries;
     this.lastRequestAt = 0;
+    this.queue = Promise.resolve();
   }
 
   async request(params) {
+    const task = this.queue.then(() => this.requestWithRetries(params));
+    this.queue = task.catch(() => {});
+    return task;
+  }
+
+  async requestWithRetries(params) {
+    let lastError = null;
+
+    for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
+      try {
+        return await this.requestOnce(params);
+      } catch (error) {
+        lastError = error;
+        if (!isRateLimitError(error) || attempt === this.maxRetries) break;
+        const backoffMs = Math.min(15000, 1500 * (attempt + 1));
+        await sleep(backoffMs);
+      }
+    }
+
+    throw lastError;
+  }
+
+  async requestOnce(params) {
     if (!this.apiKey || this.apiKey.includes('PUT_')) {
       throw new Error('Missing Etherscan API key. Set apis.etherscanApiKey in config.json.');
     }
@@ -105,8 +149,8 @@ class EtherscanClient {
     const elapsed = Date.now() - this.lastRequestAt;
     if (elapsed < this.delayMs) await sleep(this.delayMs - elapsed);
 
-    const url = new URL('https://api.etherscan.io/api');
-    for (const [key, value] of Object.entries({ ...params, apikey: this.apiKey })) {
+    const url = new URL('https://api.etherscan.io/v2/api');
+    for (const [key, value] of Object.entries({ chainid: this.chainId, ...params, apikey: this.apiKey })) {
       url.searchParams.set(key, value);
     }
 
@@ -164,13 +208,14 @@ class EtherscanClient {
 
 class AlchemyClient {
   constructor(apiKey, delayMs) {
-    this.apiKey = apiKey;
+    this.apiKey = normalizeAlchemyApiKey(apiKey);
     this.delayMs = delayMs;
     this.lastRequestAt = 0;
+    this.authFailed = false;
   }
 
   get enabled() {
-    return Boolean(this.apiKey && !this.apiKey.includes('PUT_'));
+    return Boolean(this.apiKey && !this.apiKey.includes('PUT_') && !this.authFailed);
   }
 
   async request(pathname, searchParams) {
@@ -186,6 +231,10 @@ class AlchemyClient {
 
     this.lastRequestAt = Date.now();
     const response = await fetch(url);
+    if (response.status === 401 || response.status === 403) {
+      this.authFailed = true;
+      throw new Error(`Alchemy HTTP ${response.status}; check apis.alchemyApiKey or leave it empty to skip holdings`);
+    }
     if (!response.ok) throw new Error(`Alchemy HTTP ${response.status}`);
     return response.json();
   }
@@ -288,16 +337,20 @@ function scoreWallet(summary, filters, weights) {
   add(summary.mainnetTxCount < filters.minMainnetTx, weights.lowTxCount, `mainnet tx below ${filters.minMainnetTx}`);
   add(summary.walletAgeDays < filters.minWalletAgeDays, weights.newWallet, `wallet age below ${filters.minWalletAgeDays} days`);
   add(summary.activeDays < filters.minActiveDays, weights.lowActiveDays, `active days below ${filters.minActiveDays}`);
+  const shouldScoreHoldings = summary.holdingsChecked || Boolean(filters.requireHoldingsCheck);
+
   add(summary.mintedNftCount < filters.minMintedNfts, weights.noMintedNfts, `minted NFTs below ${filters.minMintedNfts}`);
-  add(summary.holdingRate < filters.minHoldingRate, weights.lowHoldingRate, `holding rate below ${filters.minHoldingRate}`);
-  add(Boolean(filters.requireCurrentNftHolding) && summary.currentNftHoldingCount === 0, weights.noCurrentNftHolding, 'no current NFT holdings');
+  add(shouldScoreHoldings && summary.holdingRate < filters.minHoldingRate, weights.lowHoldingRate, `holding rate below ${filters.minHoldingRate}`);
+  add(shouldScoreHoldings && Boolean(filters.requireCurrentNftHolding) && summary.currentNftHoldingCount === 0, weights.noCurrentNftHolding, 'no current NFT holdings');
+
+  const holdingsPass = !shouldScoreHoldings
+    || (summary.holdingRate >= filters.minHoldingRate && (!filters.requireCurrentNftHolding || summary.currentNftHoldingCount > 0));
 
   const hardPass = summary.mainnetTxCount >= filters.minMainnetTx
     && summary.walletAgeDays >= filters.minWalletAgeDays
     && summary.activeDays >= filters.minActiveDays
     && summary.mintedNftCount >= filters.minMintedNfts
-    && summary.holdingRate >= filters.minHoldingRate
-    && (!filters.requireCurrentNftHolding || summary.currentNftHoldingCount > 0);
+    && holdingsPass;
 
   return {
     sybilScore,
@@ -337,21 +390,28 @@ async function checkWallet(wallet, clients, config) {
     const mintedNfts = extractMintedNfts(wallet, [...erc721Transfers, ...erc1155Transfers], contractFilter);
 
     let ownedNfts = [];
+    let holdingsChecked = false;
     if (clients.alchemy.enabled) {
       try {
         ownedNfts = await clients.alchemy.getNftsForOwner(wallet, contractFilter);
+        holdingsChecked = true;
       } catch (error) {
-        errors.push(`Alchemy holdings failed: ${error.message}`);
+        errors.push(`Alchemy holdings skipped: ${error.message}`);
       }
+    } else if (clients.alchemy.authFailed) {
+      errors.push('Alchemy holdings skipped: authentication failed earlier in this run.');
     } else {
-      errors.push('Alchemy API key not set; current holdings and holding rate may be incomplete.');
+      errors.push('Alchemy API key not set; current holdings and holding rate were skipped.');
     }
 
-    const holdingSummary = summarizeHoldings(ownedNfts, mintedNfts);
+    const holdingSummary = holdingsChecked
+      ? summarizeHoldings(ownedNfts, mintedNfts)
+      : { currentNftHoldingCount: null, heldMintedNftCount: null, holdingRate: null };
     const summary = {
       wallet,
       ...txSummary,
       mintedNftCount: mintedNfts.length,
+      holdingsChecked,
       ...holdingSummary
     };
     const scoring = scoreWallet(summary, config.filters, config.sybilWeights);
@@ -371,9 +431,10 @@ async function checkWallet(wallet, clients, config) {
       walletAgeDays: 0,
       activeDays: 0,
       mintedNftCount: 0,
-      currentNftHoldingCount: 0,
-      heldMintedNftCount: 0,
-      holdingRate: 0,
+      holdingsChecked: false,
+      currentNftHoldingCount: null,
+      heldMintedNftCount: null,
+      holdingRate: null,
       reasons: ['wallet check failed'],
       errors: [error.message],
       mintedNfts: []
@@ -395,8 +456,8 @@ async function main() {
   if (!wallets.length) throw new Error(`No wallet addresses found in ${walletsFile}`);
 
   const clients = {
-    etherscan: new EtherscanClient(config.apis.etherscanApiKey, toNumber(config.requestDelayMs, 250)),
-    alchemy: new AlchemyClient(config.apis.alchemyApiKey, toNumber(config.requestDelayMs, 250))
+    etherscan: new EtherscanClient(config.apis.etherscanApiKey, toNumber(config.etherscanDelayMs || config.requestDelayMs, 450), config.apis.etherscanChainId || config.chainId || '1', toNumber(config.etherscanMaxRetries, 4)),
+    alchemy: new AlchemyClient(config.apis.alchemyApiKey, toNumber(config.alchemyDelayMs || config.requestDelayMs, 450))
   };
 
   console.log(`Checking ${wallets.length} wallet(s)...`);
