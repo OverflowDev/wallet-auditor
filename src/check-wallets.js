@@ -1,0 +1,424 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+const ADDRESS_RE = /0x[a-fA-F0-9]{40}/g;
+
+function parseArgs(argv) {
+  const args = { config: 'config.json' };
+  for (let i = 2; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--config' || arg === '-c') {
+      args.config = argv[i + 1];
+      i += 1;
+    } else if (arg === '--wallets' || arg === '-w') {
+      args.walletsFile = argv[i + 1];
+      i += 1;
+    }
+  }
+  return args;
+}
+
+function readJson(filePath) {
+  return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+}
+
+function resolveFrom(baseDir, maybeRelative) {
+  if (!maybeRelative) return maybeRelative;
+  return path.isAbsolute(maybeRelative) ? maybeRelative : path.resolve(baseDir, maybeRelative);
+}
+
+function normalizeAddress(address) {
+  return String(address || '').trim().toLowerCase();
+}
+
+function uniq(values) {
+  return [...new Set(values.filter(Boolean))];
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function loadWallets(walletsFile) {
+  const text = fs.readFileSync(walletsFile, 'utf8');
+  const matches = text.match(ADDRESS_RE) || [];
+  return uniq(matches.map(normalizeAddress));
+}
+
+function toNumber(value, fallback = 0) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : fallback;
+}
+
+function dayKey(timestampSeconds) {
+  return new Date(timestampSeconds * 1000).toISOString().slice(0, 10);
+}
+
+function tokenKey(contractAddress, tokenId) {
+  return `${normalizeAddress(contractAddress)}:${String(tokenId || '0').toLowerCase()}`;
+}
+
+function csvEscape(value) {
+  const text = value == null ? '' : String(value);
+  if (!/[",\n\r]/.test(text)) return text;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function writeCsv(filePath, rows) {
+  const headers = [
+    'wallet',
+    'pass',
+    'sybilScore',
+    'mainnetTxCount',
+    'walletAgeDays',
+    'activeDays',
+    'mintedNftCount',
+    'currentNftHoldingCount',
+    'heldMintedNftCount',
+    'holdingRate',
+    'reasons',
+    'errors'
+  ];
+  const lines = [headers.join(',')];
+  for (const row of rows) {
+    lines.push(headers.map((header) => csvEscape(Array.isArray(row[header]) ? row[header].join('; ') : row[header])).join(','));
+  }
+  fs.writeFileSync(filePath, `${lines.join('\n')}\n`, 'utf8');
+}
+
+class EtherscanClient {
+  constructor(apiKey, delayMs) {
+    this.apiKey = apiKey;
+    this.delayMs = delayMs;
+    this.lastRequestAt = 0;
+  }
+
+  async request(params) {
+    if (!this.apiKey || this.apiKey.includes('PUT_')) {
+      throw new Error('Missing Etherscan API key. Set apis.etherscanApiKey in config.json.');
+    }
+
+    const elapsed = Date.now() - this.lastRequestAt;
+    if (elapsed < this.delayMs) await sleep(this.delayMs - elapsed);
+
+    const url = new URL('https://api.etherscan.io/api');
+    for (const [key, value] of Object.entries({ ...params, apikey: this.apiKey })) {
+      url.searchParams.set(key, value);
+    }
+
+    this.lastRequestAt = Date.now();
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`Etherscan HTTP ${response.status}`);
+    const data = await response.json();
+
+    if (data.status === '0' && data.message !== 'No transactions found') {
+      throw new Error(`Etherscan ${data.message || 'error'}: ${data.result || 'unknown error'}`);
+    }
+
+    return Array.isArray(data.result) ? data.result : [];
+  }
+
+  async getNormalTxs(wallet) {
+    return this.request({
+      module: 'account',
+      action: 'txlist',
+      address: wallet,
+      startblock: 0,
+      endblock: 99999999,
+      page: 1,
+      offset: 10000,
+      sort: 'asc'
+    });
+  }
+
+  async getErc721Transfers(wallet) {
+    return this.request({
+      module: 'account',
+      action: 'tokennfttx',
+      address: wallet,
+      startblock: 0,
+      endblock: 99999999,
+      page: 1,
+      offset: 10000,
+      sort: 'asc'
+    });
+  }
+
+  async getErc1155Transfers(wallet) {
+    return this.request({
+      module: 'account',
+      action: 'token1155tx',
+      address: wallet,
+      startblock: 0,
+      endblock: 99999999,
+      page: 1,
+      offset: 10000,
+      sort: 'asc'
+    });
+  }
+}
+
+class AlchemyClient {
+  constructor(apiKey, delayMs) {
+    this.apiKey = apiKey;
+    this.delayMs = delayMs;
+    this.lastRequestAt = 0;
+  }
+
+  get enabled() {
+    return Boolean(this.apiKey && !this.apiKey.includes('PUT_'));
+  }
+
+  async request(pathname, searchParams) {
+    if (!this.enabled) return null;
+
+    const elapsed = Date.now() - this.lastRequestAt;
+    if (elapsed < this.delayMs) await sleep(this.delayMs - elapsed);
+
+    const url = new URL(`https://eth-mainnet.g.alchemy.com/nft/v3/${this.apiKey}/${pathname}`);
+    for (const [key, value] of Object.entries(searchParams || {})) {
+      if (value != null && value !== '') url.searchParams.set(key, value);
+    }
+
+    this.lastRequestAt = Date.now();
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`Alchemy HTTP ${response.status}`);
+    return response.json();
+  }
+
+  async getNftsForOwner(wallet, contractAddresses) {
+    if (!this.enabled) return [];
+
+    const all = [];
+    let pageKey = null;
+    do {
+      const params = { owner: wallet, withMetadata: 'false', pageSize: 100, pageKey };
+      if (contractAddresses.length === 1) {
+        params.contractAddresses = contractAddresses[0];
+      }
+      const data = await this.request('getNFTsForOwner', params);
+      const owned = Array.isArray(data && data.ownedNfts) ? data.ownedNfts : [];
+      all.push(...owned);
+      pageKey = data && data.pageKey ? data.pageKey : null;
+    } while (pageKey);
+
+    return all.filter((nft) => {
+      const contract = normalizeAddress(nft.contract && nft.contract.address);
+      return contractAddresses.length === 0 || contractAddresses.includes(contract);
+    });
+  }
+}
+
+function summarizeNormalTxs(txs) {
+  const successful = txs.filter((tx) => String(tx.isError || '0') === '0');
+  const timestamps = successful.map((tx) => toNumber(tx.timeStamp)).filter(Boolean);
+  const activeDays = new Set(timestamps.map(dayKey)).size;
+  const firstSeenAt = timestamps.length ? Math.min(...timestamps) : null;
+  const lastSeenAt = timestamps.length ? Math.max(...timestamps) : null;
+  const walletAgeDays = firstSeenAt ? Math.floor((Date.now() - firstSeenAt * 1000) / 86400000) : 0;
+
+  return {
+    mainnetTxCount: successful.length,
+    walletAgeDays,
+    activeDays,
+    firstSeenAt: firstSeenAt ? new Date(firstSeenAt * 1000).toISOString() : null,
+    lastSeenAt: lastSeenAt ? new Date(lastSeenAt * 1000).toISOString() : null
+  };
+}
+
+function extractMintedNfts(wallet, transfers, contractFilter) {
+  const minted = new Map();
+  const normalizedWallet = normalizeAddress(wallet);
+
+  for (const transfer of transfers) {
+    const from = normalizeAddress(transfer.from);
+    const to = normalizeAddress(transfer.to);
+    const contractAddress = normalizeAddress(transfer.contractAddress);
+    const tokenId = transfer.tokenID || transfer.tokenId;
+
+    if (from !== ZERO_ADDRESS || to !== normalizedWallet) continue;
+    if (contractFilter.length && !contractFilter.includes(contractAddress)) continue;
+
+    minted.set(tokenKey(contractAddress, tokenId), {
+      contractAddress,
+      tokenId: String(tokenId || '0'),
+      tokenName: transfer.tokenName || '',
+      tokenSymbol: transfer.tokenSymbol || '',
+      standard: transfer.tokenID ? 'ERC721' : 'ERC1155',
+      timeStamp: transfer.timeStamp ? new Date(toNumber(transfer.timeStamp) * 1000).toISOString() : null
+    });
+  }
+
+  return [...minted.values()];
+}
+
+function summarizeHoldings(ownedNfts, mintedNfts) {
+  const holdingKeys = new Set();
+  for (const nft of ownedNfts) {
+    const contractAddress = normalizeAddress(nft.contract && nft.contract.address);
+    const tokenId = nft.tokenId || nft.tokenID || (nft.id && nft.id.tokenId);
+    if (contractAddress) holdingKeys.add(tokenKey(contractAddress, tokenId));
+  }
+
+  const mintedKeys = mintedNfts.map((nft) => tokenKey(nft.contractAddress, nft.tokenId));
+  const heldMintedNftCount = mintedKeys.filter((key) => holdingKeys.has(key)).length;
+  const holdingRate = mintedKeys.length ? heldMintedNftCount / mintedKeys.length : 0;
+
+  return {
+    currentNftHoldingCount: holdingKeys.size,
+    heldMintedNftCount,
+    holdingRate: Number(holdingRate.toFixed(4))
+  };
+}
+
+function scoreWallet(summary, filters, weights) {
+  const reasons = [];
+  let sybilScore = 0;
+
+  function add(condition, points, reason) {
+    if (!condition) return;
+    sybilScore += points;
+    reasons.push(reason);
+  }
+
+  add(summary.mainnetTxCount < filters.minMainnetTx, weights.lowTxCount, `mainnet tx below ${filters.minMainnetTx}`);
+  add(summary.walletAgeDays < filters.minWalletAgeDays, weights.newWallet, `wallet age below ${filters.minWalletAgeDays} days`);
+  add(summary.activeDays < filters.minActiveDays, weights.lowActiveDays, `active days below ${filters.minActiveDays}`);
+  add(summary.mintedNftCount < filters.minMintedNfts, weights.noMintedNfts, `minted NFTs below ${filters.minMintedNfts}`);
+  add(summary.holdingRate < filters.minHoldingRate, weights.lowHoldingRate, `holding rate below ${filters.minHoldingRate}`);
+  add(Boolean(filters.requireCurrentNftHolding) && summary.currentNftHoldingCount === 0, weights.noCurrentNftHolding, 'no current NFT holdings');
+
+  const hardPass = summary.mainnetTxCount >= filters.minMainnetTx
+    && summary.walletAgeDays >= filters.minWalletAgeDays
+    && summary.activeDays >= filters.minActiveDays
+    && summary.mintedNftCount >= filters.minMintedNfts
+    && summary.holdingRate >= filters.minHoldingRate
+    && (!filters.requireCurrentNftHolding || summary.currentNftHoldingCount > 0);
+
+  return {
+    sybilScore,
+    reasons,
+    pass: hardPass && sybilScore <= filters.maxSybilScore
+  };
+}
+
+async function mapConcurrent(items, concurrency, fn) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (nextIndex < items.length) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      results[currentIndex] = await fn(items[currentIndex], currentIndex);
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.max(1, concurrency) }, worker));
+  return results;
+}
+
+async function checkWallet(wallet, clients, config) {
+  const errors = [];
+  const contractFilter = (config.nftContracts || []).map(normalizeAddress).filter(Boolean);
+
+  try {
+    const [normalTxs, erc721Transfers, erc1155Transfers] = await Promise.all([
+      clients.etherscan.getNormalTxs(wallet),
+      clients.etherscan.getErc721Transfers(wallet),
+      clients.etherscan.getErc1155Transfers(wallet)
+    ]);
+
+    const txSummary = summarizeNormalTxs(normalTxs);
+    const mintedNfts = extractMintedNfts(wallet, [...erc721Transfers, ...erc1155Transfers], contractFilter);
+
+    let ownedNfts = [];
+    if (clients.alchemy.enabled) {
+      try {
+        ownedNfts = await clients.alchemy.getNftsForOwner(wallet, contractFilter);
+      } catch (error) {
+        errors.push(`Alchemy holdings failed: ${error.message}`);
+      }
+    } else {
+      errors.push('Alchemy API key not set; current holdings and holding rate may be incomplete.');
+    }
+
+    const holdingSummary = summarizeHoldings(ownedNfts, mintedNfts);
+    const summary = {
+      wallet,
+      ...txSummary,
+      mintedNftCount: mintedNfts.length,
+      ...holdingSummary
+    };
+    const scoring = scoreWallet(summary, config.filters, config.sybilWeights);
+
+    return {
+      ...summary,
+      ...scoring,
+      errors,
+      mintedNfts
+    };
+  } catch (error) {
+    return {
+      wallet,
+      pass: false,
+      sybilScore: 999,
+      mainnetTxCount: 0,
+      walletAgeDays: 0,
+      activeDays: 0,
+      mintedNftCount: 0,
+      currentNftHoldingCount: 0,
+      heldMintedNftCount: 0,
+      holdingRate: 0,
+      reasons: ['wallet check failed'],
+      errors: [error.message],
+      mintedNfts: []
+    };
+  }
+}
+
+async function main() {
+  const args = parseArgs(process.argv);
+  const configPath = path.resolve(process.cwd(), args.config);
+  const configDir = path.dirname(configPath);
+  const config = readJson(configPath);
+
+  const walletsFile = resolveFrom(configDir, args.walletsFile || config.walletsFile);
+  const outputDir = resolveFrom(configDir, config.outputDir || './results');
+  fs.mkdirSync(outputDir, { recursive: true });
+
+  const wallets = loadWallets(walletsFile);
+  if (!wallets.length) throw new Error(`No wallet addresses found in ${walletsFile}`);
+
+  const clients = {
+    etherscan: new EtherscanClient(config.apis.etherscanApiKey, toNumber(config.requestDelayMs, 250)),
+    alchemy: new AlchemyClient(config.apis.alchemyApiKey, toNumber(config.requestDelayMs, 250))
+  };
+
+  console.log(`Checking ${wallets.length} wallet(s)...`);
+  const rows = await mapConcurrent(wallets, toNumber(config.concurrency, 2), async (wallet, index) => {
+    console.log(`[${index + 1}/${wallets.length}] ${wallet}`);
+    return checkWallet(wallet, clients, config);
+  });
+
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const jsonPath = path.join(outputDir, `wallet_report_${timestamp}.json`);
+  const csvPath = path.join(outputDir, `wallet_report_${timestamp}.csv`);
+
+  fs.writeFileSync(jsonPath, JSON.stringify({ generatedAt: new Date().toISOString(), config: { ...config, apis: { ...config.apis, etherscanApiKey: '***', alchemyApiKey: config.apis.alchemyApiKey ? '***' : '' } }, rows }, null, 2), 'utf8');
+  writeCsv(csvPath, rows);
+
+  const passed = rows.filter((row) => row.pass).length;
+  console.log(`Done. Passed: ${passed}/${rows.length}`);
+  console.log(`JSON: ${jsonPath}`);
+  console.log(`CSV:  ${csvPath}`);
+}
+
+main().catch((error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

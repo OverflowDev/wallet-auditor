@@ -1,0 +1,2 @@
+# One wallet per line. CSV/plain text is okay; the script extracts 0x addresses automatically.
+0x0000000000000000000000000000000000000000

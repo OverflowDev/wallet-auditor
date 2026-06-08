@@ -1,0 +1,16 @@
+{
+    "name":  "wallet-auditor",
+    "version":  "1.0.0",
+    "description":  "Ethereum wallet auditor for mainnet activity, NFT mints, holdings, holding rate, and sybil-style scoring.",
+    "private":  true,
+    "type":  "commonjs",
+    "scripts":  {
+                    "check":  "node src/check-wallets.js --config config.json",
+                    "check:example":  "node src/check-wallets.js --config config.example.json",
+                    "validate":  "node --check src/check-wallets.js",
+                    "start":  "node src/check-wallets.js --config config.json"
+                },
+    "engines":  {
+                    "node":  "\u003e=18.0.0"
+                }
+}

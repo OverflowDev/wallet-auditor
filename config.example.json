@@ -1,0 +1,28 @@
+{
+  "walletsFile": "./data/wallets.txt",
+  "outputDir": "./results",
+  "concurrency": 2,
+  "requestDelayMs": 250,
+  "apis": {
+    "etherscanApiKey": "PUT_ETHERSCAN_API_KEY_HERE",
+    "alchemyApiKey": ""
+  },
+  "filters": {
+    "minMainnetTx": 5,
+    "minWalletAgeDays": 30,
+    "minActiveDays": 3,
+    "minMintedNfts": 1,
+    "minHoldingRate": 0.5,
+    "requireCurrentNftHolding": false,
+    "maxSybilScore": 45
+  },
+  "nftContracts": [],
+  "sybilWeights": {
+    "lowTxCount": 20,
+    "newWallet": 20,
+    "lowActiveDays": 15,
+    "noMintedNfts": 15,
+    "lowHoldingRate": 20,
+    "noCurrentNftHolding": 10
+  }
+}
