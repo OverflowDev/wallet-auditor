@@ -11,21 +11,40 @@ function parseArgs(argv) {
   const args = { config: 'config.json' };
   for (let i = 2; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--config' || arg === '-c') {
+    if (arg === '--help' || arg === '-h') {
+      args.help = true;
+    } else if (arg === '--config' || arg === '-c') {
+      if (!argv[i + 1]) throw new Error(`${arg} requires a file path`);
       args.config = argv[i + 1];
       i += 1;
     } else if (arg === '--wallets' || arg === '-w') {
+      if (!argv[i + 1]) throw new Error(`${arg} requires a file path`);
       args.walletsFile = argv[i + 1];
       i += 1;
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
     }
   }
   return args;
 }
 
-function readJson(filePath) {
-  return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+function printHelp() {
+  console.log(`Usage: node src/check-wallets.js [options]
+
+Options:
+  -c, --config <file>   Config JSON path. Default: config.json
+  -w, --wallets <file>  Wallet list path. Overrides config.walletsFile
+  -h, --help            Show this help message`);
 }
 
+function readJson(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error(`Config file not found: ${filePath}`);
+    throw new Error(`Failed to read config ${filePath}: ${error.message}`);
+  }
+}
 function resolveFrom(baseDir, maybeRelative) {
   if (!maybeRelative) return maybeRelative;
   return path.isAbsolute(maybeRelative) ? maybeRelative : path.resolve(baseDir, maybeRelative);
@@ -61,16 +80,71 @@ function normalizeAlchemyApiKey(apiKey) {
 }
 
 function loadWallets(walletsFile) {
-  const text = fs.readFileSync(walletsFile, 'utf8');
+  let text;
+  try {
+    text = fs.readFileSync(walletsFile, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error(`Wallet file not found: ${walletsFile}`);
+    throw error;
+  }
   const matches = text.match(ADDRESS_RE) || [];
   return uniq(matches.map(normalizeAddress));
 }
-
 function toNumber(value, fallback = 0) {
   const number = Number(value);
   return Number.isFinite(number) ? number : fallback;
 }
 
+function asNonNegativeNumber(value, fallback, name) {
+  const number = toNumber(value, fallback);
+  if (number < 0) throw new Error(`${name} must be 0 or greater`);
+  return number;
+}
+
+function normalizeContractFilter(contracts) {
+  return uniq((contracts || []).map(normalizeAddress)).filter(Boolean);
+}
+
+function assertAddressList(addresses, name) {
+  const invalid = addresses.filter((address) => !/^0x[a-f0-9]{40}$/.test(address));
+  if (invalid.length) throw new Error(`${name} contains invalid address(es): ${invalid.join(', ')}`);
+}
+
+function validateConfig(config) {
+  if (!config || typeof config !== 'object') throw new Error('Config must be a JSON object');
+  if (!config.apis || typeof config.apis !== 'object') config.apis = {};
+  if (!config.filters || typeof config.filters !== 'object') config.filters = {};
+  if (!config.sybilWeights || typeof config.sybilWeights !== 'object') config.sybilWeights = {};
+
+  const filters = config.filters;
+  filters.minMainnetTx = asNonNegativeNumber(filters.minMainnetTx, 5, 'filters.minMainnetTx');
+  filters.minWalletAgeDays = asNonNegativeNumber(filters.minWalletAgeDays, 30, 'filters.minWalletAgeDays');
+  filters.minActiveDays = asNonNegativeNumber(filters.minActiveDays, 3, 'filters.minActiveDays');
+  filters.minMintedNfts = asNonNegativeNumber(filters.minMintedNfts, 1, 'filters.minMintedNfts');
+  filters.minHoldingRate = asNonNegativeNumber(filters.minHoldingRate, 0.5, 'filters.minHoldingRate');
+  if (filters.minHoldingRate > 1) throw new Error('filters.minHoldingRate must be between 0 and 1');
+  filters.maxSybilScore = asNonNegativeNumber(filters.maxSybilScore, 45, 'filters.maxSybilScore');
+  filters.requireCurrentNftHolding = Boolean(filters.requireCurrentNftHolding);
+  filters.requireHoldingsCheck = Boolean(filters.requireHoldingsCheck);
+
+  const weights = config.sybilWeights;
+  weights.lowTxCount = asNonNegativeNumber(weights.lowTxCount, 20, 'sybilWeights.lowTxCount');
+  weights.newWallet = asNonNegativeNumber(weights.newWallet, 20, 'sybilWeights.newWallet');
+  weights.lowActiveDays = asNonNegativeNumber(weights.lowActiveDays, 15, 'sybilWeights.lowActiveDays');
+  weights.noMintedNfts = asNonNegativeNumber(weights.noMintedNfts, 15, 'sybilWeights.noMintedNfts');
+  weights.lowHoldingRate = asNonNegativeNumber(weights.lowHoldingRate, 20, 'sybilWeights.lowHoldingRate');
+  weights.noCurrentNftHolding = asNonNegativeNumber(weights.noCurrentNftHolding, 10, 'sybilWeights.noCurrentNftHolding');
+
+  config.concurrency = Math.max(1, Math.floor(asNonNegativeNumber(config.concurrency, 2, 'concurrency')));
+  config.requestDelayMs = asNonNegativeNumber(config.requestDelayMs, 450, 'requestDelayMs');
+  config.etherscanDelayMs = asNonNegativeNumber(config.etherscanDelayMs || config.requestDelayMs, config.requestDelayMs, 'etherscanDelayMs');
+  config.alchemyDelayMs = asNonNegativeNumber(config.alchemyDelayMs || config.requestDelayMs, config.requestDelayMs, 'alchemyDelayMs');
+  config.etherscanMaxRetries = Math.floor(asNonNegativeNumber(config.etherscanMaxRetries, 4, 'etherscanMaxRetries'));
+  config.nftContracts = normalizeContractFilter(config.nftContracts);
+  assertAddressList(config.nftContracts, 'nftContracts');
+
+  return config;
+}
 function dayKey(timestampSeconds) {
   return new Date(timestampSeconds * 1000).toISOString().slice(0, 10);
 }
@@ -181,41 +255,45 @@ class EtherscanClient {
     return Array.isArray(data.result) ? data.result : [];
   }
 
+  async requestAllPages(params, pageSize = 10000) {
+    const all = [];
+    for (let page = 1; ; page += 1) {
+      const batch = await this.request({ ...params, page, offset: pageSize });
+      all.push(...batch);
+      if (batch.length < pageSize) break;
+    }
+    return all;
+  }
+
   async getNormalTxs(wallet) {
-    return this.request({
+    return this.requestAllPages({
       module: 'account',
       action: 'txlist',
       address: wallet,
       startblock: 0,
       endblock: 99999999,
-      page: 1,
-      offset: 10000,
       sort: 'asc'
     });
   }
 
   async getErc721Transfers(wallet) {
-    return this.request({
+    return this.requestAllPages({
       module: 'account',
       action: 'tokennfttx',
       address: wallet,
       startblock: 0,
       endblock: 99999999,
-      page: 1,
-      offset: 10000,
       sort: 'asc'
     });
   }
 
   async getErc1155Transfers(wallet) {
-    return this.request({
+    return this.requestAllPages({
       module: 'account',
       action: 'token1155tx',
       address: wallet,
       startblock: 0,
       endblock: 99999999,
-      page: 1,
-      offset: 10000,
       sort: 'asc'
     });
   }
@@ -258,17 +336,19 @@ class AlchemyClient {
     if (!this.enabled) return [];
 
     const all = [];
-    let pageKey = null;
-    do {
-      const params = { owner: wallet, withMetadata: 'false', pageSize: 100, pageKey };
-      if (contractAddresses.length === 1) {
-        params.contractAddresses = contractAddresses[0];
-      }
-      const data = await this.request('getNFTsForOwner', params);
-      const owned = Array.isArray(data && data.ownedNfts) ? data.ownedNfts : [];
-      all.push(...owned);
-      pageKey = data && data.pageKey ? data.pageKey : null;
-    } while (pageKey);
+    const contractBatches = contractAddresses.length ? contractAddresses : [null];
+
+    for (const contractAddress of contractBatches) {
+      let pageKey = null;
+      do {
+        const params = { owner: wallet, withMetadata: 'false', pageSize: 100, pageKey };
+        if (contractAddress) params.contractAddresses = [contractAddress];
+        const data = await this.request('getNFTsForOwner', params);
+        const owned = Array.isArray(data && data.ownedNfts) ? data.ownedNfts : [];
+        all.push(...owned);
+        pageKey = data && data.pageKey ? data.pageKey : null;
+      } while (pageKey);
+    }
 
     return all.filter((nft) => {
       const contract = normalizeAddress(nft.contract && nft.contract.address);
@@ -392,7 +472,7 @@ async function mapConcurrent(items, concurrency, fn) {
 
 async function checkWallet(wallet, clients, config) {
   const errors = [];
-  const contractFilter = (config.nftContracts || []).map(normalizeAddress).filter(Boolean);
+  const contractFilter = config.nftContracts || [];
 
   try {
     const [normalTxs, erc721Transfers, erc1155Transfers] = await Promise.all([
@@ -459,9 +539,13 @@ async function checkWallet(wallet, clients, config) {
 
 async function main() {
   const args = parseArgs(process.argv);
+  if (args.help) {
+    printHelp();
+    return;
+  }
   const configPath = path.resolve(process.cwd(), args.config);
   const configDir = path.dirname(configPath);
-  const config = readJson(configPath);
+  const config = validateConfig(readJson(configPath));
 
   const walletsFile = resolveFrom(configDir, args.walletsFile || config.walletsFile);
   const outputDir = resolveFrom(configDir, config.outputDir || './results');
@@ -471,8 +555,8 @@ async function main() {
   if (!wallets.length) throw new Error(`No wallet addresses found in ${walletsFile}`);
 
   const clients = {
-    etherscan: new EtherscanClient(config.apis.etherscanApiKey, toNumber(config.etherscanDelayMs || config.requestDelayMs, 450), config.apis.etherscanChainId || config.chainId || '1', toNumber(config.etherscanMaxRetries, 4)),
-    alchemy: new AlchemyClient(config.apis.alchemyApiKey, toNumber(config.alchemyDelayMs || config.requestDelayMs, 450))
+    etherscan: new EtherscanClient(config.apis.etherscanApiKey, config.etherscanDelayMs, config.apis.etherscanChainId || config.chainId || '1', config.etherscanMaxRetries),
+    alchemy: new AlchemyClient(config.apis.alchemyApiKey, config.alchemyDelayMs)
   };
 
   console.log(`Checking ${wallets.length} wallet(s)...`);
@@ -502,3 +586,4 @@ main().catch((error) => {
   console.error(error.message);
   process.exitCode = 1;
 });
+
